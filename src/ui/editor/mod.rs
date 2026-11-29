@@ -504,15 +504,34 @@ impl Editor {
     }
 
     /// Draws in logical pixels, including what is being drawn right now.
-    pub fn render(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
+    /// Changes whenever the finished annotations do.
+    pub fn revision(&self) -> u64 {
+        self.document.borrow().revision()
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.document.borrow().is_blank()
+    }
+
+    /// The finished annotations, in frame pixels.
+    pub fn render_document(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
+        self.document.borrow().render(cr)
+    }
+
+    /// The stroke being drawn, in logical pixels.
+    pub fn render_stroke(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
+        let stroke = self.stroke.borrow();
+        if stroke.is_empty() {
+            return Ok(());
+        }
         cr.save()?;
         cr.scale(1.0 / self.scale, 1.0 / self.scale);
-        self.document.borrow().render(cr)?;
-        let stroke = self.stroke.borrow();
-        if !stroke.is_empty() {
-            document::draw(cr, &self.stroke_op(stroke.clone()))?;
-        }
+        document::draw(cr, &self.stroke_op(stroke.clone()))?;
         cr.restore()
+    }
+
+    pub fn has_stroke(&self) -> bool {
+        !self.stroke.borrow().is_empty()
     }
 
     pub fn flatten(

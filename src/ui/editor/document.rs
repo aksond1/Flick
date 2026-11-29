@@ -28,20 +28,29 @@ pub enum Op {
 pub struct Document {
     ops: Vec<Op>,
     undone: Vec<Op>,
+    /// Grows with every change, so a picture of the document can be reused.
+    revision: u64,
 }
 
 impl Document {
     pub fn push(&mut self, op: Op) {
         self.ops.push(op);
         self.undone.clear();
+        self.revision += 1;
     }
 
     pub fn undo(&mut self) {
         self.undone.extend(self.ops.pop());
+        self.revision += 1;
     }
 
     pub fn redo(&mut self) {
         self.ops.extend(self.undone.pop());
+        self.revision += 1;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn clear(&mut self) {

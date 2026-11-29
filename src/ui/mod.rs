@@ -1,4 +1,6 @@
+mod canvas;
 pub mod editor;
+mod frames;
 pub mod overlay;
 pub mod preview;
 pub mod selection;

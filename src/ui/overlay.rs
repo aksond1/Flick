@@ -1,5 +1,6 @@
 use super::{
     ask_path,
+    canvas::{self, Canvas},
     editor::{Editor, Tool},
     preview::Preview,
     selection::Selection,
@@ -14,7 +15,7 @@ use crate::{
     record::{Audio, Recorder},
 };
 use anyhow::{Context, Result};
-use gtk::{cairo, gdk, gio, glib, prelude::*};
+use gtk::{cairo, gdk, gio, glib, graphene, pango, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -170,7 +171,9 @@ pub struct Overlay {
     /// Keeps itself alive until the window closes.
     keep: RefCell<Option<Rc<Overlay>>>,
     window: gtk::ApplicationWindow,
-    canvas: gtk::DrawingArea,
+    canvas: Canvas,
+    /// The finished annotations as a texture, with the document revision.
+    annotations: RefCell<Option<(u64, gdk::MemoryTexture)>>,
     toolbar: Toolbar,
     selection: RefCell<Selection>,
     frame: Frame,
@@ -256,7 +259,7 @@ pub fn open(
     );
     let picture = gtk::Picture::for_paintable(&texture);
     picture.set_content_fit(gtk::ContentFit::Fill);
-    let canvas = gtk::DrawingArea::new();
+    let canvas = Canvas::default();
     let toolbar = Toolbar::new();
     let layers = gtk::Overlay::new();
     layers.set_child(Some(&picture));
@@ -278,6 +281,7 @@ pub fn open(
         selection: RefCell::new(Selection::new(screen, locked).with_guides(config.guides)),
         window,
         canvas,
+        annotations: RefCell::default(),
         toolbar,
         frame,
         output,
@@ -324,9 +328,9 @@ pub fn open(
 fn connect(o: &Rc<Overlay>) {
     // Widgets outlive closures only through `o`; weak references avoid a cycle.
     let weak = Rc::downgrade(o);
-    o.canvas.set_draw_func(move |_, cr, w, h| {
+    o.canvas.set_draw_func(move |s, w, h| {
         if let Some(o) = weak.upgrade() {
-            let _ = o.draw(cr, w, h);
+            o.draw(s, w, h);
         }
     });
 
@@ -544,6 +548,18 @@ fn connect(o: &Rc<Overlay>) {
     let weak = Rc::downgrade(o);
     o.window.connect_realize(move |w| {
         let Some(surface) = w.surface() else { return };
+        if super::frames::enabled() {
+            let clock = surface.frame_clock();
+            let weak = weak.clone();
+            let name = weak
+                .upgrade()
+                .map(|o| o.output.name.clone())
+                .unwrap_or_default();
+            super::frames::watch(&clock, name, move || {
+                weak.upgrade()
+                    .is_some_and(|o| o.selection.borrow().dragging() || o.zoom.get().is_some())
+            });
+        }
         // GTK may set its own input region on layout, so ours is reapplied.
         let weak = weak.clone();
         surface.connect_layout(move |_, _, _| {
@@ -622,88 +638,113 @@ impl Overlay {
         self.canvas.queue_draw();
     }
 
-    fn draw(&self, cr: &cairo::Context, w: i32, h: i32) -> Result<(), cairo::Error> {
+    fn draw(&self, sn: &gtk::Snapshot, w: i32, h: i32) {
         let s = self.selection.borrow();
+        let accent = canvas::rgba(ACCENT, 1.0);
         if !self.selecting() {
             // Only a border, kept clear of the recorded pixels.
             if let Some(r) = s.region {
-                let (red, green, blue) = if self.previewing() {
-                    ACCENT
+                let color = if self.previewing() {
+                    accent
                 } else {
                     let (r, g, b) = track::COLOR;
                     let c = |v: u8| f64::from(v) / 255.0;
-                    (c(r), c(g), c(b))
+                    canvas::rgba((c(r), c(g), c(b)), 1.0)
                 };
-                cr.set_source_rgb(red, green, blue);
-                let width = f64::from(track::WIDTH);
-                let off = f64::from(track::SPACE) + width / 2.0;
-                cr.set_line_width(width);
-                cr.rectangle(
-                    f64::from(r.x) - off,
-                    f64::from(r.y) - off,
-                    f64::from(r.w) + 2.0 * off,
-                    f64::from(r.h) + 2.0 * off,
-                );
-                cr.stroke()?;
+                let far = track::SPACE + track::WIDTH;
+                let outer = Rect::new(r.x - far, r.y - far, r.w + 2 * far, r.h + 2 * far);
+                canvas::ring(sn, outer, track::WIDTH, &color);
                 if let Mode::Recording(rec, _) = &*self.mode.borrow() {
                     rec.border_drawn(r);
                 }
             }
-            return Ok(());
+            return;
         }
-        let (ar, ag, ab) = ACCENT;
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
-        cr.rectangle(0.0, 0.0, w.into(), h.into());
-        if let Some(r) = s.region {
-            cr.rectangle(r.x.into(), r.y.into(), r.w.into(), r.h.into());
-            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        let dim = gdk::RGBA::new(0.0, 0.0, 0.0, 0.45);
+        canvas::fill_around(sn, Rect::new(0, 0, w, h), s.region, &dim);
+        let Some(r) = s.region else { return };
+        sn.push_clip(&canvas::rect(r));
+        self.draw_annotations(sn);
+        if self.editor().has_stroke() {
+            let cr = sn.append_cairo(&canvas::rect(r));
+            let _ = self.editor().render_stroke(&cr);
         }
-        cr.fill()?;
-        let Some(r) = s.region else { return Ok(()) };
-        cr.save()?;
-        cr.rectangle(r.x.into(), r.y.into(), r.w.into(), r.h.into());
-        cr.clip();
-        self.editor().render(cr)?;
-        cr.restore()?;
-        cr.set_source_rgb(ar, ag, ab);
-        cr.set_line_width(2.0);
-        cr.rectangle(
-            f64::from(r.x) - 1.0,
-            f64::from(r.y) - 1.0,
-            f64::from(r.w) + 2.0,
-            f64::from(r.h) + 2.0,
+        sn.pop();
+        canvas::ring(
+            sn,
+            Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4),
+            2,
+            &accent,
         );
-        cr.stroke()?;
         if self.editing.get() {
-            return Ok(());
+            return;
         }
-        cr.set_line_width(1.0);
-        cr.set_dash(&[6.0, 5.0], 0.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.7);
+        let white = gdk::RGBA::WHITE;
+        let line = gdk::RGBA::new(1.0, 1.0, 1.0, 0.7);
         for ([a, b], _) in s.guides() {
-            cr.move_to(f64::from(a.0) + 0.5, f64::from(a.1) + 0.5);
-            cr.line_to(f64::from(b.0) + 0.5, f64::from(b.1) + 0.5);
+            canvas::dashes(sn, a, b, 6.0, 5.0, &line);
         }
-        cr.stroke()?;
-        cr.set_dash(&[], 0.0);
-        for ((x, y), _) in s.handles() {
-            cr.arc(x.into(), y.into(), 5.0, 0.0, std::f64::consts::TAU);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.fill_preserve()?;
-            cr.set_source_rgb(ar, ag, ab);
-            cr.set_line_width(2.0);
-            cr.stroke()?;
+        for (p, _) in s.handles() {
+            canvas::dot(sn, p, 5.0, 2.0, &white, &accent);
         }
         if s.dragging() || self.zoom.get().is_some() {
             let p = self.pixels(r);
-            let text = format!("{} × {}", p.w, p.h);
-            cr.set_font_size(14.0);
+            let layout = self
+                .canvas
+                .create_pango_layout(Some(&format!("{} × {}", p.w, p.h)));
+            let mut font = pango::FontDescription::from_string("Sans");
+            font.set_absolute_size(14.0 * f64::from(pango::SCALE));
+            layout.set_font_description(Some(&font));
+            let baseline = layout.baseline() as f32 / pango::SCALE as f32;
             let y = if r.y > 24 { r.y - 8 } else { r.y + 20 };
-            cr.move_to(f64::from(r.x) + 4.0, y.into());
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.show_text(&text)?;
+            sn.save();
+            sn.translate(&graphene::Point::new(r.x as f32 + 4.0, y as f32 - baseline));
+            sn.append_layout(&layout, &white);
+            sn.restore();
         }
-        Ok(())
+    }
+
+    /// Draws the finished annotations from a texture made again only when
+    /// they change, so dragging the region does not rasterize them.
+    fn draw_annotations(&self, sn: &gtk::Snapshot) {
+        let e = self.editor();
+        if e.is_blank() {
+            return;
+        }
+        let revision = e.revision();
+        let mut cache = self.annotations.borrow_mut();
+        if cache.as_ref().is_none_or(|(r, _)| *r != revision) {
+            *cache = match self.annotation_texture() {
+                Ok(t) => Some((revision, t)),
+                Err(err) => {
+                    eprintln!("flick: drawing annotations: {err}");
+                    None
+                }
+            };
+        }
+        if let Some((_, t)) = &*cache {
+            sn.append_texture(t, &canvas::rect(self.screen));
+        }
+    }
+
+    fn annotation_texture(&self) -> Result<gdk::MemoryTexture> {
+        let (w, h) = (self.frame.width as i32, self.frame.height as i32);
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+        {
+            let cr = cairo::Context::new(&surface)?;
+            self.editor().render_document(&cr)?;
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data()?.to_vec();
+        // Little-endian ARGB32 is premultiplied BGRA.
+        Ok(gdk::MemoryTexture::new(
+            w,
+            h,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from_owned(data),
+            stride,
+        ))
     }
 
     fn editor(&self) -> &Rc<Editor> {
