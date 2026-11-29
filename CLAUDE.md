@@ -15,7 +15,7 @@ Work follows staged milestones:
 - **0-3 (done):** capture, frozen overlay, selection, Copy, Download, Lock, Esc; recording with system audio (stop by the button or by launching `flick` again) and an in-region preview; an in-region editor (brush, text, undo, redo, clear).
 - **4 (done):** the settings window, launch behaviors (main, alternative), Quit behavior, Hyprland keybindings, microphone, optional guide lines, moving a locked region.
 - **5:** pausing recordings, copying a recording without saving, multi-monitor (done), fractional scaling (lock checks the logical size; tested at 1.25), PKGBUILD (done, `packaging/arch/flick-git`); 60 FPS under load (done: measured in the nested Hyprland on a 1920x1080 headless output showing `mpv av://lavfi:testsrc2=rate=60`, 10 s per size; idle 99 % new frames at every size, with all 12 cores busy 99.5 % at 320x240, 98.5 % at 720p, 96 % at 1080p, where the compositor itself delivers 58.7 frames/s; x264 `veryfast` keeps up, so the preset stays). Stage 5 is complete.
-- **6:** smooth selection (done: the overlay draws with GSK nodes, see Canvas), release 0.1.0 (`packaging/arch/flick` builds the `v0.1.0` tag; its `sha256sums` are filled in with `updpkgsums` once the tag is on GitHub).
+- **6:** smooth selection (done: the overlay draws with GSK nodes, see Canvas), release 0.1.0 (`packaging/arch/flick` builds the `v0.1.0` tag; done, released).
 
 The spec for the settings is the user's note `~/repos/Obsidian/Flick/Settings.md`. Hardware encoding is intentionally excluded. GIF/WebM export was dropped: videos are MP4 only.
 

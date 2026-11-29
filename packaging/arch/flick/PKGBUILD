@@ -14,8 +14,7 @@ depends=(
 makedepends=('cargo')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Filled in once the v$pkgver tag is on GitHub: updpkgsums
-sha256sums=('SKIP')
+sha256sums=('08546cbed6e93af2e93cd7a736dfc599ce09fa04de943ee72a1b9e644a536410')
 
 prepare() {
   cd "Flick-$pkgver"
