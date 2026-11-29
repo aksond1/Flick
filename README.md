@@ -4,7 +4,7 @@ Region screenshots and screen recording for Hyprland (Wayland), written in Rust 
 
 Everything happens inside the selected region: selecting, editing, recording and playback. Only the settings have a window of their own.
 
-> Work in progress. Screenshots, recording, preview, the editor, the settings and multiple monitors are ready.
+> Version 0.1.0. Screenshots, recording, preview, the editor, the settings and multiple monitors are ready.
 
 ## Features
 
@@ -23,11 +23,12 @@ Everything happens inside the selected region: selecting, editing, recording and
 
 ```sh
 git clone https://github.com/aksond1/Flick.git
-cd Flick/packaging/arch
+cd Flick/packaging/arch/flick       # the latest release
+# cd Flick/packaging/arch/flick-git # or the latest commit
 makepkg -si
 ```
 
-This builds the latest commit from GitHub and installs `flick`, plus a **Flick Settings** entry for app launchers.
+This builds Flick from GitHub and installs `flick`, plus a **Flick Settings** entry for app launchers.
 
 ### From source
 
