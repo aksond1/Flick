@@ -4,6 +4,8 @@ Region screenshots and screen recording for Hyprland (Wayland), written in Rust 
 
 Everything happens inside the selected region: selecting, editing, recording and playback. Only the settings have a window of their own.
 
+![A selected region with guide lines and the toolbar below it](docs/screenshots/selection.jpg)
+
 > Version 0.1.0. Screenshots, recording, preview, the editor, the settings and multiple monitors are ready.
 
 ## Features
@@ -92,6 +94,20 @@ flick outputs
 flick shot --region 0,0,400,300 --file a.png    # without --file: clipboard
 flick record --region 0,0,400,300 --seconds 5 --file a.mp4   # --mic, --no-audio
 ```
+
+## Screenshots
+
+The editor, drawing with the brush inside the region:
+
+![The editor with a brush stroke in the region and the editing toolbar](docs/screenshots/editor.jpg)
+
+Recording the region, with stop, pause, the timer and the grip for moving it:
+
+![A region being recorded, with stop, pause, timer and grip](docs/screenshots/recording.jpg)
+
+The preview, playing the recording inside the region with seeking, volume, save, copy and delete:
+
+![The recording playing inside the region, with the preview controls below it](docs/screenshots/preview.jpg)
 
 ## Configuration
 
