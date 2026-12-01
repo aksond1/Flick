@@ -4,11 +4,13 @@ pub mod color;
 pub mod document;
 mod stepper;
 
+use crate::config::EditorState;
 use color::{Color, PRESETS, Picker, hex, paint_swatch, parse};
 use document::{Document, Op};
 use gtk::{cairo, gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
 };
 use stepper::Stepper;
@@ -19,6 +21,16 @@ pub enum Tool {
     Text,
 }
 
+/// The text being typed.
+struct Entry {
+    /// Sits on the overlay.
+    view: gtk::TextView,
+    /// Top left corner in frame pixels.
+    at: (f64, f64),
+    /// The written text being changed, with its index in the document.
+    original: Option<(usize, Op)>,
+}
+
 pub struct Editor {
     pub panel: gtk::Box,
     pub copy: gtk::Button,
@@ -27,10 +39,14 @@ pub struct Editor {
     pub error: gtk::Label,
     document: RefCell<Document>,
     tool: Cell<Tool>,
+    /// Brush and text.
     colors: Cell<(Color, Color)>,
+    /// Remembers colors, brush width, font and text size between launches.
+    state: PathBuf,
+    /// The saved choices are being applied, so they are not saved meanwhile.
+    loading: Cell<bool>,
     stroke: RefCell<Vec<(f64, f64)>>,
-    /// Where typing goes on; the widget sits on the overlay.
-    entry: RefCell<Option<(gtk::TextView, (i32, i32))>>,
+    entry: RefCell<Option<Entry>>,
     entry_css: gtk::CssProvider,
     layers: gtk::Overlay,
     /// Frame pixels per logical pixel.
@@ -50,7 +66,12 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(layers: &gtk::Overlay, scale: f64, changed: impl Fn(bool) + 'static) -> Rc<Self> {
+    pub fn new(
+        layers: &gtk::Overlay,
+        scale: f64,
+        state: PathBuf,
+        changed: impl Fn(bool) + 'static,
+    ) -> Rc<Self> {
         let button = |icon: &str, tip: &str| {
             let b = gtk::Button::from_icon_name(icon);
             b.set_tooltip_text(Some(tip));
@@ -89,7 +110,8 @@ impl Editor {
         color.set_tooltip_text(Some("Color"));
         color.set_popover(Some(&popover));
 
-        let width = Stepper::new(1, 100, 4, "Brush width");
+        let initial = EditorState::default();
+        let width = Stepper::new(1, 100, initial.width, "Brush width");
         // As wide as the font field, so the panel keeps its size between tools.
         let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0);
         slider.add_css_class("flick-field");
@@ -97,7 +119,7 @@ impl Editor {
         slider.set_focusable(false);
         slider.set_tooltip_text(Some("Brush width"));
         slider.set_value(width.value());
-        let size = Stepper::new(6, 300, 24, "Text size");
+        let size = Stepper::new(6, 300, initial.size, "Text size");
         let mut families: Vec<String> = layers
             .pango_context()
             .list_families()
@@ -120,7 +142,7 @@ impl Editor {
         // The closed list shortens long names, so the field keeps its size.
         font.set_list_factory(Some(&name_factory(false)));
         font.set_factory(Some(&name_factory(true)));
-        let default = families.iter().position(|f| f == "Sans");
+        let default = families.iter().position(|f| *f == initial.font);
         font.set_selected(default.unwrap_or(0) as u32);
 
         let undo = button("edit-undo-symbolic", "Undo");
@@ -179,7 +201,6 @@ impl Editor {
             &entry_css,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
         );
-        let red = parse(PRESETS[0]).unwrap();
         let e = Rc::new(Self {
             panel,
             copy,
@@ -188,7 +209,9 @@ impl Editor {
             error,
             document: RefCell::default(),
             tool: Cell::new(Tool::Brush),
-            colors: Cell::new((red, red)),
+            colors: Cell::new((red(), red())),
+            state,
+            loading: Cell::new(false),
             stroke: RefCell::default(),
             entry: RefCell::new(None),
             entry_css,
@@ -227,6 +250,13 @@ impl Editor {
         });
         let pop = popover.clone();
         e.picker.connect_done(move || pop.popdown());
+        // Saved once the choice is made, not on every step of a drag.
+        let weak = Rc::downgrade(&e);
+        popover.connect_closed(move |_| {
+            if let Some(e) = weak.upgrade() {
+                e.save_state();
+            }
+        });
         let weak = Rc::downgrade(&e);
         e.brush.connect_toggled(move |b| {
             if let Some(e) = weak.upgrade() {
@@ -248,12 +278,14 @@ impl Editor {
         e.width.connect_changed(move || {
             if let Some(e) = weak.upgrade() {
                 e.slider.set_value(e.width.value());
+                e.save_state();
             }
         });
         let weak = Rc::downgrade(&e);
         e.size.connect_changed(move || {
             if let Some(e) = weak.upgrade() {
                 e.style_entry();
+                e.save_state();
             }
         });
         let weak = Rc::downgrade(&e);
@@ -261,6 +293,7 @@ impl Editor {
             if let Some(e) = weak.upgrade() {
                 e.style_entry();
                 e.focus_entry();
+                e.save_state();
             }
         });
         // The list's own popover: Escape there only empties the search.
@@ -291,6 +324,7 @@ impl Editor {
             e.document.borrow_mut().clear();
             e.update(false);
         });
+        e.load_state();
         e.set_tool(Tool::Brush);
         e
     }
@@ -335,6 +369,53 @@ impl Editor {
         });
         self.swatch.queue_draw();
         self.style_entry();
+    }
+
+    /// Takes the choices last made, also in another overlay of this launch.
+    pub fn load_state(&self) {
+        let s = EditorState::load(&self.state)
+            .unwrap_or_else(|err| {
+                eprintln!("flick: {err:#}");
+                None
+            })
+            .unwrap_or_default();
+        self.loading.set(true);
+        let color = |c: &str| parse(c).unwrap_or_else(red);
+        self.colors.set((color(&s.brush), color(&s.text)));
+        self.width.set(s.width);
+        self.size.set(s.size);
+        // A font that is no longer installed leaves the current one.
+        if let Some(i) = self.font_index(&s.font) {
+            self.font.set_selected(i);
+        }
+        self.loading.set(false);
+        self.show_color();
+        self.style_entry();
+    }
+
+    fn save_state(&self) {
+        if self.loading.get() {
+            return;
+        }
+        let (brush, text) = self.colors.get();
+        let state = EditorState {
+            brush: hex(brush),
+            text: hex(text),
+            width: self.width.value() as i32,
+            font: self.family(),
+            size: self.size.value() as i32,
+        };
+        if EditorState::load(&self.state).ok().flatten().as_ref() == Some(&state) {
+            return;
+        }
+        if let Err(err) = state.save(&self.state) {
+            eprintln!("flick: saving the editor's choices: {err:#}");
+        }
+    }
+
+    fn font_index(&self, family: &str) -> Option<u32> {
+        let list = self.font.model().and_downcast::<gtk::StringList>()?;
+        (0..list.n_items()).find(|&i| list.string(i).is_some_and(|s| s == family))
     }
 
     fn show_color(&self) {
@@ -384,8 +465,45 @@ impl Editor {
             }
             // The first press elsewhere only finishes the current text.
             Tool::Text if self.commit_text() => {}
-            Tool::Text => self.start_text((p.0.round() as i32, p.1.round() as i32)),
+            Tool::Text => {
+                let found = self.document.borrow().text_at(self.to_frame(p));
+                match found {
+                    Some((index, op)) => self.change_text(index, op),
+                    None => {
+                        let at = (p.0.round(), p.1.round());
+                        self.start_text(self.to_frame(at), "", None);
+                    }
+                }
+            }
         }
+    }
+
+    /// Opens a written text for typing, with its font, size and color.
+    fn change_text(self: &Rc<Self>, index: usize, op: Op) {
+        let Op::Text {
+            at,
+            text,
+            family,
+            size,
+            color,
+        } = &op
+        else {
+            return;
+        };
+        // Taken from the text, not chosen, so not remembered.
+        self.loading.set(true);
+        let (brush, _) = self.colors.get();
+        self.colors.set((brush, *color));
+        self.size.set((size / self.scale).round() as i32);
+        if let Some(i) = self.font_index(family) {
+            self.font.set_selected(i);
+        }
+        self.loading.set(false);
+        self.show_color();
+        let (at, text) = (*at, text.clone());
+        self.document.borrow_mut().hide(Some(index));
+        self.start_text(at, &text, Some((index, op)));
+        (self.changed)(false);
     }
 
     pub fn drag(&self, p: (f64, f64)) {
@@ -413,15 +531,21 @@ impl Editor {
         }
     }
 
-    fn start_text(self: &Rc<Self>, at: (i32, i32)) {
+    /// `at` is in frame pixels.
+    fn start_text(self: &Rc<Self>, at: (f64, f64), text: &str, original: Option<(usize, Op)>) {
         let view = gtk::TextView::new();
         view.add_css_class("flick-entry");
         view.set_halign(gtk::Align::Start);
         view.set_valign(gtk::Align::Start);
-        view.set_margin_start(at.0);
-        view.set_margin_top(at.1);
+        view.set_margin_start((at.0 / self.scale).round() as i32);
+        view.set_margin_top((at.1 / self.scale).round() as i32);
+        view.buffer().set_text(text);
         self.layers.add_overlay(&view);
-        *self.entry.borrow_mut() = Some((view.clone(), at));
+        *self.entry.borrow_mut() = Some(Entry {
+            view: view.clone(),
+            at,
+            original,
+        });
         let weak = Rc::downgrade(self);
         view.buffer().connect_changed(move |_| {
             if let Some(e) = weak.upgrade() {
@@ -448,7 +572,7 @@ impl Editor {
 
     /// A text view does not grow by itself, so it is sized like the final text.
     fn size_entry(&self) {
-        let Some(view) = self.entry.borrow().as_ref().map(|(v, _)| v.clone()) else {
+        let Some(view) = self.entry.borrow().as_ref().map(|e| e.view.clone()) else {
             return;
         };
         let b = view.buffer();
@@ -476,7 +600,7 @@ impl Editor {
 
     /// Back to typing after a choice in the panel.
     fn focus_entry(&self) {
-        let view = self.entry.borrow().as_ref().map(|(v, _)| v.clone());
+        let view = self.entry.borrow().as_ref().map(|e| e.view.clone());
         if let Some(v) = view {
             v.grab_focus();
         }
@@ -484,20 +608,33 @@ impl Editor {
 
     /// Turns the text being typed into an operation. False if there was none.
     pub fn commit_text(&self) -> bool {
-        let Some((view, at)) = self.entry.take() else {
+        let Some(Entry { view, at, original }) = self.entry.take() else {
             return false;
         };
         let b = view.buffer();
         let text = b.text(&b.start_iter(), &b.end_iter(), false);
         self.layers.remove_overlay(&view);
-        if !text.trim().is_empty() {
-            self.document.borrow_mut().push(Op::Text {
-                at: self.to_frame((at.0.into(), at.1.into())),
-                text: text.into(),
-                family: self.family(),
-                size: self.size.value() * self.scale,
-                color: self.colors.get().1,
-            });
+        let op = (!text.trim().is_empty()).then(|| Op::Text {
+            at,
+            text: text.to_string(),
+            family: self.family(),
+            size: self.size.value() * self.scale,
+            color: self.colors.get().1,
+        });
+        {
+            let mut d = self.document.borrow_mut();
+            d.hide(None);
+            match (original, op) {
+                // Unchanged: nothing to undo.
+                (Some((_, old)), Some(new)) if old == new => {}
+                // Emptied text is removed.
+                (Some((target, _)), with) => d.push(Op::Replace {
+                    target,
+                    with: with.map(Box::new),
+                }),
+                (None, Some(new)) => d.push(new),
+                (None, None) => {}
+            }
         }
         self.update(false);
         true
@@ -511,6 +648,16 @@ impl Editor {
 
     pub fn is_blank(&self) -> bool {
         self.document.borrow().is_blank()
+    }
+
+    /// Moves the annotations by frame pixels.
+    pub fn translate(&self, dx: f64, dy: f64) {
+        self.document.borrow_mut().translate(dx, dy);
+    }
+
+    /// How far the annotations have been moved in all, in frame pixels.
+    pub fn moved(&self) -> (f64, f64) {
+        self.document.borrow().moved()
     }
 
     /// The finished annotations, in frame pixels.
@@ -541,6 +688,10 @@ impl Editor {
     ) -> anyhow::Result<crate::capture::Frame> {
         self.document.borrow().flatten(frame, origin)
     }
+}
+
+fn red() -> Color {
+    parse(PRESETS[0]).unwrap()
 }
 
 fn name_factory(short: bool) -> gtk::SignalListItemFactory {

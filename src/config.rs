@@ -396,22 +396,61 @@ impl Lock {
     }
 }
 
+/// The editor's last choices, so a new launch starts with them. Missing
+/// fields take their defaults, so older files still load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorState {
+    /// Brush color as `#rrggbb`.
+    pub brush: String,
+    /// Text color as `#rrggbb`.
+    pub text: String,
+    /// Brush width in logical pixels.
+    pub width: i32,
+    pub font: String,
+    /// Text size in logical pixels.
+    pub size: i32,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            brush: "#e53935".into(),
+            text: "#e53935".into(),
+            width: 4,
+            font: "Sans".into(),
+            size: 24,
+        }
+    }
+}
+
+impl EditorState {
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        read_toml(path)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_toml(path, self)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub config: PathBuf,
     pub lock: PathBuf,
+    /// What the editor remembers between launches.
+    pub editor: PathBuf,
     pub cache: PathBuf,
 }
 
 impl Paths {
     pub fn new() -> Result<Self> {
         let d = ProjectDirs::from("", "", "flick").context("cannot find the home directory")?;
+        let state = d.state_dir().context("no state directory")?;
         Ok(Self {
             config: d.config_dir().join("config.toml"),
-            lock: d
-                .state_dir()
-                .context("no state directory")?
-                .join("lock.toml"),
+            lock: state.join("lock.toml"),
+            editor: state.join("editor.toml"),
             cache: d.cache_dir().to_owned(),
         })
     }
@@ -441,6 +480,20 @@ fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_state_fills_missing_fields() {
+        let s: EditorState = toml::from_str("brush = \"#000000\"\nwidth = 9\n").unwrap();
+        let d = EditorState::default();
+        assert_eq!(
+            s,
+            EditorState {
+                brush: "#000000".into(),
+                width: 9,
+                ..d
+            }
+        );
+    }
 
     #[test]
     fn lock_round_trip_and_staleness() {

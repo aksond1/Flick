@@ -155,6 +155,14 @@ impl Group {
     }
 }
 
+/// The finished annotations as a texture, with the document revision and how
+/// far they had been moved when it was made.
+struct Annotations {
+    revision: u64,
+    moved: (f64, f64),
+    texture: gdk::MemoryTexture,
+}
+
 pub struct Overlay {
     app: gtk::Application,
     picture: gtk::Picture,
@@ -172,8 +180,7 @@ pub struct Overlay {
     keep: RefCell<Option<Rc<Overlay>>>,
     window: gtk::ApplicationWindow,
     canvas: Canvas,
-    /// The finished annotations as a texture, with the document revision.
-    annotations: RefCell<Option<(u64, gdk::MemoryTexture)>>,
+    annotations: RefCell<Option<Annotations>>,
     toolbar: Toolbar,
     selection: RefCell<Selection>,
     frame: Frame,
@@ -301,7 +308,7 @@ pub fn open(
     group.members.borrow_mut().push(Rc::downgrade(&o));
     let weak = Rc::downgrade(&o);
     let scale = f64::from(o.frame.width) / f64::from(o.screen.w);
-    let editor = Editor::new(&o.layers, scale, move |replace| {
+    let editor = Editor::new(&o.layers, scale, o.paths.editor.clone(), move |replace| {
         if let Some(o) = weak.upgrade() {
             if replace && o.editing.get() {
                 o.refresh();
@@ -705,25 +712,43 @@ impl Overlay {
     }
 
     /// Draws the finished annotations from a texture made again only when
-    /// they change, so dragging the region does not rasterize them.
+    /// they change, so dragging the region does not rasterize them: while it
+    /// moves, the texture is only shifted.
     fn draw_annotations(&self, sn: &gtk::Snapshot) {
         let e = self.editor();
         if e.is_blank() {
             return;
         }
-        let revision = e.revision();
+        let (revision, moved) = (e.revision(), e.moved());
+        let dragging = self.selection.borrow().dragging();
         let mut cache = self.annotations.borrow_mut();
-        if cache.as_ref().is_none_or(|(r, _)| *r != revision) {
+        let stale = cache
+            .as_ref()
+            .is_none_or(|a| a.revision != revision || (a.moved != moved && !dragging));
+        if stale {
             *cache = match self.annotation_texture() {
-                Ok(t) => Some((revision, t)),
+                Ok(texture) => Some(Annotations {
+                    revision,
+                    moved,
+                    texture,
+                }),
                 Err(err) => {
                     eprintln!("flick: drawing annotations: {err}");
                     None
                 }
             };
         }
-        if let Some((_, t)) = &*cache {
-            sn.append_texture(t, &canvas::rect(self.screen));
+        if let Some(a) = &*cache {
+            // Frame pixels to logical ones.
+            let scale = f64::from(self.screen.w) / f64::from(self.frame.width);
+            let shift = graphene::Point::new(
+                ((moved.0 - a.moved.0) * scale) as f32,
+                ((moved.1 - a.moved.1) * scale) as f32,
+            );
+            sn.save();
+            sn.translate(&shift);
+            sn.append_texture(&a.texture, &canvas::rect(self.screen));
+            sn.restore();
         }
     }
 
@@ -762,6 +787,9 @@ impl Overlay {
     fn set_editing(self: &Rc<Self>, on: bool) {
         let leaving = self.editing.get() && !on;
         self.editor().commit_text();
+        if on && !self.editing.get() {
+            self.editor().load_state();
+        }
         self.editing.set(on);
         self.toolbar.error.set_visible(false);
         self.editor().error.set_visible(false);
@@ -912,7 +940,21 @@ impl Overlay {
     }
 
     fn drag_to(&self, p: (i32, i32)) {
-        self.selection.borrow_mut().update(p);
+        let (before, after) = {
+            let mut s = self.selection.borrow_mut();
+            let before = s.region.filter(|_| s.moving());
+            s.update(p);
+            (before, s.region)
+        };
+        // Annotations belong to the region and move with it.
+        if let (Some(a), Some(b)) = (before, after)
+            && self.selecting()
+            && a != b
+        {
+            let (a, b) = (self.pixels(a), self.pixels(b));
+            self.editor()
+                .translate(f64::from(b.x - a.x), f64::from(b.y - a.y));
+        }
         self.canvas.queue_draw();
     }
 

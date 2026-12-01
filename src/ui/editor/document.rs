@@ -22,6 +22,27 @@ pub enum Op {
     },
     /// Hides everything before it; being an operation, it can be undone.
     Clear,
+    /// Puts `with` in place of the operation at index `target`, or removes it
+    /// when `None`; how a text is changed after it was written, undoably.
+    Replace {
+        target: usize,
+        with: Option<Box<Op>>,
+    },
+}
+
+impl Op {
+    fn translate(&mut self, dx: f64, dy: f64) {
+        match self {
+            Op::Stroke { points, .. } => {
+                for p in points {
+                    *p = (p.0 + dx, p.1 + dy);
+                }
+            }
+            Op::Text { at, .. } => *at = (at.0 + dx, at.1 + dy),
+            Op::Replace { with: Some(op), .. } => op.translate(dx, dy),
+            Op::Replace { with: None, .. } | Op::Clear => {}
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -30,6 +51,10 @@ pub struct Document {
     undone: Vec<Op>,
     /// Grows with every change, so a picture of the document can be reused.
     revision: u64,
+    /// The sum of all translations; a picture made before one is only shifted.
+    moved: (f64, f64),
+    /// Not drawn while it is being changed.
+    hidden: Option<usize>,
 }
 
 impl Document {
@@ -53,6 +78,19 @@ impl Document {
         self.revision
     }
 
+    /// Moves every annotation, also those that undo or redo bring back, so
+    /// they follow a moved region. Not a change of its own: it cannot be undone.
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        for op in self.ops.iter_mut().chain(&mut self.undone) {
+            op.translate(dx, dy);
+        }
+        self.moved = (self.moved.0 + dx, self.moved.1 + dy);
+    }
+
+    pub fn moved(&self) -> (f64, f64) {
+        self.moved
+    }
+
     pub fn clear(&mut self) {
         if !self.is_blank() {
             self.push(Op::Clear);
@@ -68,16 +106,76 @@ impl Document {
     }
 
     pub fn is_blank(&self) -> bool {
-        self.visible().is_empty()
+        self.drawn().is_empty()
     }
 
-    fn visible(&self) -> &[Op] {
-        let start = self.ops.iter().rposition(|o| *o == Op::Clear);
-        &self.ops[start.map_or(0, |i| i + 1)..]
+    /// Hides the operation at `index` until called again with `None`.
+    pub fn hide(&mut self, index: Option<usize>) {
+        if self.hidden != index {
+            self.hidden = index;
+            self.revision += 1;
+        }
+    }
+
+    /// What is on the picture, bottom first, each with the index that a
+    /// replacement targets.
+    fn drawn(&self) -> Vec<(usize, &Op)> {
+        let start = self
+            .ops
+            .iter()
+            .rposition(|o| *o == Op::Clear)
+            .map_or(0, |i| i + 1);
+        let replaced: Vec<usize> = self
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Replace { target, .. } => Some(*target),
+                _ => None,
+            })
+            .chain(self.hidden)
+            .collect();
+        self.ops
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter(|(i, _)| !replaced.contains(i))
+            .filter_map(|(i, o)| match o {
+                Op::Replace { with, .. } => with.as_deref().map(|w| (i, w)),
+                Op::Clear => None,
+                _ => Some((i, o)),
+            })
+            .collect()
+    }
+
+    /// The topmost text whose box contains `p`, with its index.
+    pub fn text_at(&self, p: (f64, f64)) -> Option<(usize, Op)> {
+        self.drawn()
+            .into_iter()
+            .rev()
+            .find(|(_, o)| {
+                let Op::Text {
+                    at,
+                    text,
+                    family,
+                    size,
+                    ..
+                } = o
+                else {
+                    return false;
+                };
+                let (w, h) = text_size(text, family, *size);
+                // A little slack makes short texts easier to hit.
+                let pad = size / 4.0;
+                p.0 >= at.0 - pad
+                    && p.1 >= at.1 - pad
+                    && p.0 <= at.0 + w + pad
+                    && p.1 <= at.1 + h + pad
+            })
+            .map(|(i, o)| (i, o.clone()))
     }
 
     pub fn render(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
-        self.visible().iter().try_for_each(|o| draw(cr, o))
+        self.drawn().iter().try_for_each(|(_, o)| draw(cr, o))
     }
 
     /// `frame` is a cutout whose top left corner is at `origin`.
@@ -117,9 +215,23 @@ pub fn font(family: &str, size: f64) -> pango::FontDescription {
     font
 }
 
+/// Width and height of a text as `draw` lays it out.
+fn text_size(text: &str, family: &str, size: f64) -> (f64, f64) {
+    let measure = || -> Result<(f64, f64), cairo::Error> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)?;
+        let cr = cairo::Context::new(&surface)?;
+        let layout = pangocairo::functions::create_layout(&cr);
+        layout.set_font_description(Some(&font(family, size)));
+        layout.set_text(text);
+        let (_, logical) = layout.pixel_extents();
+        Ok((logical.width().into(), logical.height().into()))
+    };
+    measure().unwrap_or((0.0, 0.0))
+}
+
 pub fn draw(cr: &cairo::Context, op: &Op) -> Result<(), cairo::Error> {
     match op {
-        Op::Clear => Ok(()),
+        Op::Clear | Op::Replace { .. } => Ok(()),
         Op::Stroke {
             points,
             width,
@@ -184,6 +296,52 @@ mod tests {
         }
     }
 
+    fn shown(d: &Document) -> Vec<Op> {
+        d.drawn().into_iter().map(|(_, o)| o.clone()).collect()
+    }
+
+    fn text(x: f64, s: &str) -> Op {
+        Op::Text {
+            at: (x, 0.0),
+            text: s.into(),
+            family: "Sans".into(),
+            size: 20.0,
+            color: (0.0, 0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn texts_are_replaced_undoably() {
+        let mut d = Document::default();
+        d.push(text(0.0, "one"));
+        d.push(dot(500.0, 500.0));
+        let (i, found) = d.text_at((5.0, 10.0)).unwrap();
+        assert_eq!((i, &found), (0, &text(0.0, "one")));
+        assert!(d.text_at((300.0, 10.0)).is_none());
+        d.hide(Some(0));
+        assert_eq!(shown(&d), [dot(500.0, 500.0)]);
+        assert!(d.text_at((5.0, 10.0)).is_none());
+        d.hide(None);
+        d.push(Op::Replace {
+            target: 0,
+            with: Some(Box::new(text(0.0, "two"))),
+        });
+        assert_eq!(shown(&d), [dot(500.0, 500.0), text(0.0, "two")]);
+        // The replacement is found and replaced in turn.
+        let (j, _) = d.text_at((5.0, 10.0)).unwrap();
+        assert_eq!(j, 2);
+        d.push(Op::Replace {
+            target: j,
+            with: None,
+        });
+        assert_eq!(shown(&d), [dot(500.0, 500.0)]);
+        d.translate(1.0, 0.0);
+        d.undo();
+        assert_eq!(shown(&d), [dot(501.0, 500.0), text(1.0, "two")]);
+        d.undo();
+        assert_eq!(shown(&d), [text(1.0, "one"), dot(501.0, 500.0)]);
+    }
+
     fn white() -> Frame {
         Frame {
             width: 20,
@@ -202,14 +360,14 @@ mod tests {
         d.clear();
         assert!(d.is_blank() && d.can_undo());
         d.undo();
-        assert_eq!(d.visible().len(), 2);
+        assert_eq!(shown(&d).len(), 2);
         d.undo();
-        assert_eq!(d.visible(), [dot(1.0, 1.0)]);
+        assert_eq!(shown(&d), [dot(1.0, 1.0)]);
         d.redo();
         d.redo();
         assert!(d.is_blank() && !d.can_redo());
         d.push(dot(3.0, 3.0));
-        assert_eq!(d.visible(), [dot(3.0, 3.0)]);
+        assert_eq!(shown(&d), [dot(3.0, 3.0)]);
         d.undo();
         d.undo();
         d.push(dot(4.0, 4.0));
@@ -225,6 +383,33 @@ mod tests {
         let at = |x: usize, y: usize| &f.data[(y * 20 + x) * 4..][..3];
         assert_eq!(at(5, 5), [0, 0, 255]);
         assert_eq!(at(15, 5), [255, 255, 255]);
+    }
+
+    #[test]
+    fn translate_moves_done_and_undone() {
+        let mut d = Document::default();
+        d.push(dot(1.0, 2.0));
+        d.push(Op::Text {
+            at: (5.0, 5.0),
+            text: "a".into(),
+            family: "Sans".into(),
+            size: 10.0,
+            color: (0.0, 0.0, 0.0),
+        });
+        d.undo();
+        let revision = d.revision();
+        d.translate(10.0, -1.0);
+        assert_eq!(d.revision(), revision);
+        assert_eq!(d.moved(), (10.0, -1.0));
+        assert_eq!(shown(&d), [dot(11.0, 1.0)]);
+        d.redo();
+        assert!(matches!(
+            &shown(&d)[1],
+            Op::Text {
+                at: (15.0, 4.0),
+                ..
+            }
+        ));
     }
 
     #[test]
