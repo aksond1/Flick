@@ -6,7 +6,7 @@ Everything happens inside the selected region: selecting, editing, recording and
 
 ![A selected region with guide lines and the toolbar below it](docs/screenshots/selection.jpg)
 
-> Version 0.1.0. Screenshots, recording, preview, the editor, the settings and multiple monitors are ready.
+> Version 0.1.1. Screenshots, recording, preview, the editor, the settings and multiple monitors are ready.
 
 ## Features
 
