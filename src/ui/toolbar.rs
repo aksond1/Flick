@@ -10,6 +10,8 @@ pub struct Toolbar {
     pub pause: gtk::Button,
     pub edit: gtk::Button,
     pub copy: gtk::Button,
+    /// Reads the QR codes or else the text in the region and copies it.
+    pub text: gtk::Button,
     pub download: gtk::Button,
     pub close: gtk::Button,
     pub time: gtk::Label,
@@ -42,11 +44,12 @@ impl Toolbar {
         pause.set_visible(false);
         let edit = button("document-edit-symbolic", "Edit");
         let copy = button("edit-copy-symbolic", "Copy to clipboard");
+        let text = button("scanner-symbolic", "Copy text or QR code");
         let download = button("folder-download-symbolic", "Save");
         let close = button("window-close-symbolic", "Close");
         row.append(&settings);
         row.append(&lock);
-        for b in [&play, &pause, &edit, &copy, &download, &close] {
+        for b in [&play, &pause, &edit, &copy, &text, &download, &close] {
             row.append(b);
         }
         let time = gtk::Label::new(Some("00:00"));
@@ -74,6 +77,7 @@ impl Toolbar {
             pause,
             edit,
             copy,
+            text,
             download,
             close,
             time,
@@ -104,6 +108,7 @@ impl Toolbar {
             &self.settings,
             &self.edit,
             &self.copy,
+            &self.text,
             &self.download,
             &self.close,
         ] {

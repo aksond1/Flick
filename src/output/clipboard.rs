@@ -11,6 +11,10 @@ pub fn copy_png(png: &[u8]) -> Result<()> {
     wl_copy("image/png", png)
 }
 
+pub fn copy_text(text: &str) -> Result<()> {
+    wl_copy("text/plain;charset=utf-8", text.as_bytes())
+}
+
 pub fn copy_file(path: &Path) -> Result<()> {
     let uri = file_uri(&path.canonicalize()?);
     wl_copy("text/uri-list", format!("{uri}\r\n").as_bytes())

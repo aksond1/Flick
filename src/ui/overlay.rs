@@ -11,11 +11,11 @@ use crate::{
     capture::{CaptureRequest, Frame, OutputInfo, track, wlr::WlrBackend},
     config::{Action, Behavior, Config, Launch, Lock, Paths},
     geometry::{Rect, place_panel},
-    output::{clipboard, save},
+    output::{clipboard, ocr, save},
     record::{Audio, Recorder},
 };
 use anyhow::{Context, Result};
-use gtk::{cairo, gdk, gio, glib, graphene, pango, prelude::*};
+use gtk::{cairo, gdk, gio, glib, graphene, gsk, pango, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -34,6 +34,10 @@ const SETTLE: Duration = Duration::from_millis(100);
 const ZOOM_STEP: f64 = 1.1;
 /// Scrolling counts as finished after this pause; then the behavior runs.
 const ZOOM_DONE: Duration = Duration::from_millis(400);
+/// One pass of the scan line shown while text is recognized.
+const SWEEP: Duration = Duration::from_millis(450);
+/// Height of the fading trail above the scan line.
+const TRAIL: f32 = 28.0;
 const ACCENT: (f64, f64, f64) = (0.1, 0.45, 0.91);
 const CSS: &str = "
 window.flick-overlay { background: transparent; }
@@ -204,6 +208,8 @@ pub struct Overlay {
     zoom: Cell<Option<(Rect, f64)>>,
     /// Counts scroll events, so a new one outdates a pending finish.
     zooms: Cell<u32>,
+    /// When the scan line started, while text is recognized.
+    scan: Cell<Option<Instant>>,
 }
 
 /// One output as it was when Flick started.
@@ -303,6 +309,7 @@ pub fn open(
         group: group.clone(),
         zoom: Cell::new(None),
         zooms: Cell::new(0),
+        scan: Cell::new(None),
     });
     *o.keep.borrow_mut() = Some(o.clone());
     group.members.borrow_mut().push(Rc::downgrade(&o));
@@ -510,6 +517,12 @@ fn connect(o: &Rc<Overlay>) {
             }
         });
     }
+    let weak = Rc::downgrade(o);
+    o.toolbar.text.connect_clicked(move |_| {
+        if let Some(o) = weak.upgrade() {
+            o.copy_text();
+        }
+    });
     for b in [&o.toolbar.download, &o.editor().save] {
         let weak = Rc::downgrade(o);
         b.connect_clicked(move |_| {
@@ -675,6 +688,9 @@ impl Overlay {
         if self.editor().has_stroke() {
             let cr = sn.append_cairo(&canvas::rect(r));
             let _ = self.editor().render_stroke(&cr);
+        }
+        if let Some(start) = self.scan.get() {
+            draw_scan(sn, r, start.elapsed());
         }
         sn.pop();
         canvas::ring(
@@ -1219,12 +1235,69 @@ impl Overlay {
         )
     }
 
-    fn png(&self) -> Result<Vec<u8>> {
+    /// The region in frame pixels with its annotations.
+    fn picture(&self) -> Result<Frame> {
         let region = self.selection.borrow().region.context("nothing selected")?;
         self.editor().commit_text();
         let r = self.pixels(region);
-        let frame = self.editor().flatten(self.frame.crop(r)?, (r.x, r.y))?;
-        save::encode_png(&frame)
+        self.editor().flatten(self.frame.crop(r)?, (r.x, r.y))
+    }
+
+    fn png(&self) -> Result<Vec<u8>> {
+        save::encode_png(&self.picture()?)
+    }
+
+    /// Reads the codes or else the text in the region on a worker thread while a scan line
+    /// runs over it, copies the text and closes once the line reaches the
+    /// bottom; the overlay stays when there is no text or recognition fails.
+    fn copy_text(self: &Rc<Self>) {
+        if self.asking.get() || self.scan.get().is_some() {
+            return;
+        }
+        let frame = match self.picture() {
+            Ok(f) => f,
+            Err(e) => return self.failed(e),
+        };
+        self.toolbar.text.set_sensitive(false);
+        self.toolbar.error.set_visible(false);
+        self.scan.set(Some(Instant::now()));
+        let weak = Rc::downgrade(self);
+        self.canvas.add_tick_callback(move |c, _| {
+            c.queue_draw();
+            if weak.upgrade().is_some_and(|o| o.scan.get().is_some()) {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        let o = self.clone();
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(move || ocr::read(&frame))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("text recognition crashed")));
+            // Closed meanwhile (Esc): the text is not wanted any more.
+            if o.keep.borrow().is_none() {
+                return o.scan.set(None);
+            }
+            let r = r.and_then(|text| {
+                anyhow::ensure!(!text.is_empty(), "no text or code found");
+                clipboard::copy_text(&text)
+            });
+            if let Err(e) = r {
+                o.scan.set(None);
+                o.toolbar.text.set_sensitive(true);
+                return o.failed(e);
+            }
+            let start = o.scan.get().unwrap_or_else(Instant::now);
+            let pass = SWEEP.as_nanos();
+            let left = pass - start.elapsed().as_nanos() % pass;
+            glib::timeout_add_local_once(Duration::from_nanos(left as u64), move || {
+                o.scan.set(None);
+                if o.keep.borrow().is_some() {
+                    o.window.close();
+                }
+            });
+        });
     }
 
     fn behavior(&self) -> Behavior {
@@ -1413,4 +1486,27 @@ impl Overlay {
             }
         }
     }
+}
+
+/// A line in the accent color with a fading trail, going down `r` once per
+/// `SWEEP`, slower at the edges.
+fn draw_scan(sn: &gtk::Snapshot, r: Rect, elapsed: Duration) {
+    let t = (elapsed.as_secs_f32() / SWEEP.as_secs_f32()).fract();
+    let eased = t * t * (3.0 - 2.0 * t);
+    let y = r.y as f32 + eased * r.h as f32;
+    let (x, w) = (r.x as f32, r.w as f32);
+    let trail = graphene::Rect::new(x, y - TRAIL, w, TRAIL);
+    sn.append_linear_gradient(
+        &trail,
+        &graphene::Point::new(x, y - TRAIL),
+        &graphene::Point::new(x, y),
+        &[
+            gsk::ColorStop::new(0.0, canvas::rgba(ACCENT, 0.0)),
+            gsk::ColorStop::new(1.0, canvas::rgba(ACCENT, 0.35)),
+        ],
+    );
+    sn.append_color(
+        &canvas::rgba(ACCENT, 1.0),
+        &graphene::Rect::new(x, y - 1.0, w, 2.0),
+    );
 }

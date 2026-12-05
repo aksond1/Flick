@@ -11,6 +11,10 @@ depends=(
   'gst-plugin-gtk4' 'gst-plugins-base' 'gst-plugins-good' 'gst-libav'
   'ffmpeg' 'wl-clipboard' 'pipewire-pulse'
 )
+optdepends=(
+  'tesseract: Copy text (with tesseract-data-eng, tesseract-data-ukr, ...)'
+  'zbar: Copy QR codes and barcodes'
+)
 makedepends=('cargo' 'git')
 provides=('flick')
 conflicts=('flick')

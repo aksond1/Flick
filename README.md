@@ -41,6 +41,8 @@ sudo pacman -S --needed gtk4 gtk4-layer-shell gst-plugin-gtk4 gst-plugins-base \
   gst-plugins-good gst-libav ffmpeg wl-clipboard pipewire-pulse
 ```
 
+For Copy text, also install `tesseract` and the languages you read, e.g. `tesseract-data-eng tesseract-data-ukr`. Flick uses every installed language. For QR codes and barcodes, install `zbar`.
+
 Building also requires Rust (edition 2024).
 
 ```sh
@@ -70,6 +72,7 @@ Behaviors that do not show the toolbar act as soon as the mouse is released; wit
 | Pause | While recording: pause, then resume; the paused time is left out of the video and the timer |
 | Edit | Open the editor |
 | Copy | Copy the image and close |
+| Copy text | Copy the contents of the QR codes and barcodes in the region, or else its recognized text, and close (needs `zbar` and `tesseract`) |
 | Download | Save the image and close |
 | Close | Close, copying or saving first if the settings say so |
 
