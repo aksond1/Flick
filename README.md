@@ -6,7 +6,7 @@ Everything happens inside the selected region: selecting, editing, recording and
 
 ![A selected region with guide lines and the toolbar below it](docs/screenshots/selection.jpg)
 
-> Version 0.1.1. Screenshots, recording, preview, the editor, the settings and multiple monitors are ready.
+> Version 0.1.2. Screenshots, recording, preview, the editor, text and QR code recognition, the settings and multiple monitors are ready.
 
 ## Features
 
@@ -16,6 +16,7 @@ Everything happens inside the selected region: selecting, editing, recording and
 - **Recording:** MP4 with system audio and, optionally, the microphone; pause and resume as often as you like, and move the region while recording.
 - **Preview:** the video plays inside the region, with seeking and volume; save it, or copy it to the clipboard without saving.
 - **Editor:** brush and text, any color, font, size, undo, redo, clear.
+- **Text and QR codes:** one button copies the contents of the QR codes and barcodes in the region, or else its text, recognized offline with Tesseract in every installed language.
 - **Two keybindings:** a main and an alternative behavior after selecting (copy, save, show the toolbar, in any useful mix). With a locked region, a behavior that does not show the toolbar shoots at once, with no UI.
 - **Settings window:** keybindings written into your Hyprland config, folders, asking where to save, file names, what Esc does, guide lines, frame rate, audio, microphone, pointer, and Reset to Defaults.
 
@@ -31,6 +32,12 @@ makepkg -si
 ```
 
 This builds Flick from GitHub and installs `flick`, plus a **Flick Settings** entry for app launchers.
+
+For the text and QR code button, also install the optional dependencies, with the Tesseract languages you read:
+
+```sh
+sudo pacman -S --needed tesseract tesseract-data-eng tesseract-data-ukr zbar
+```
 
 ### From source
 
@@ -72,7 +79,7 @@ Behaviors that do not show the toolbar act as soon as the mouse is released; wit
 | Pause | While recording: pause, then resume; the paused time is left out of the video and the timer |
 | Edit | Open the editor |
 | Copy | Copy the image and close |
-| Copy text | Copy the contents of the QR codes and barcodes in the region, or else its recognized text, and close (needs `zbar` and `tesseract`) |
+| Copy text or QR code | Copy the contents of the QR codes and barcodes in the region, or else its recognized text, and close (needs `zbar` and `tesseract`) |
 | Download | Save the image and close |
 | Close | Close, copying or saving first if the settings say so |
 
